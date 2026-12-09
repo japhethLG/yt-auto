@@ -33,8 +33,17 @@ class ThumbProvider : ContentProvider() {
             file.parentFile?.mkdirs()
             // Write to a temp name first so a failed download never leaves a half file in the cache.
             val tmp = File(file.path + ".tmp")
-            URL("https://i.ytimg.com/vi/$id/mqdefault.jpg").openStream().use { input -> tmp.outputStream().use(input::copyTo) }
-            tmp.renameTo(file)
+            try {
+                val conn = URL("https://i.ytimg.com/vi/$id/mqdefault.jpg").openConnection().apply {
+                    connectTimeout = 8_000
+                    readTimeout = 10_000
+                }
+                conn.getInputStream().use { input -> tmp.outputStream().use(input::copyTo) }
+                tmp.renameTo(file)
+            } catch (e: Throwable) {
+                tmp.delete()
+                throw e
+            }
         }
         return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
     }

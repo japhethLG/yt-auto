@@ -13,6 +13,10 @@ internal fun mapStrip(onWatch: Boolean, hasNext: Boolean) =
 // The car's strips stay up while a video is stopped (spec video-title); the flag needs Car API 4.
 internal fun stripsPinned(onWatch: Boolean, playing: Boolean, carApi: Int) = onWatch && !playing && carApi >= 4
 
+// Same pin flag, also used briefly to force the host's strips visible when a tap/jitter-tap fails to show them.
+internal fun stripsPinnedWithReveal(onWatch: Boolean, playing: Boolean, carApi: Int, tempReveal: Boolean): Boolean =
+    stripsPinned(onWatch, playing, carApi) || (tempReveal && onWatch && carApi >= 4)
+
 // The car's strips are up when the visible area shrinks into the stable one, the part they never cover (spec
 // title-with-strips). On the DHU 800x400: idle [12,12,788,388], strips and stable [12,88,712,388]. A media card
 // beside the app shrinks the page too, and reads as no strips.
@@ -22,6 +26,10 @@ internal fun stripsShown(w: Int, h: Int, area: List<Int>?, stable: List<Int>?): 
     val (sl, st, sr, sb) = stable
     return l >= sl && t >= st && r <= sr && b <= sb
 }
+
+// Effective strip state including a temporary reveal fallback on fullscreen video (never overrides split view).
+internal fun effectiveStripsShown(w: Int, h: Int, area: List<Int>?, stable: List<Int>?, tempReveal: Boolean): Boolean =
+    stripsShown(w, h, area, stable) || (tempReveal && webViewBounds(w, h, area) == listOf(0, 0, w, h))
 
 // Tells the page whether the car's strips are up, for the video title (yta-strips on <html>).
 internal fun stripsJs(shown: Boolean) = "document.documentElement.classList.toggle('yta-strips',$shown)"

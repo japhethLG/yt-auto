@@ -39,16 +39,20 @@ internal var sharedSession: MediaSession? = null
 // screen being recreated (e.g. a host that ends the session while the reverse camera is up).
 internal var pageUrl = ""
 
-// Android Auto disconnected: the next car screen opens on the home page, not the last video (spec reconnect-home),
-// unless the driver turned on [resume] (spec reconnect-resume). A car screen recreated while still connected
-// (reverse camera) keeps both.
+// Android Auto disconnected: tear down the car display/WebView/GPS so nothing heats the phone while disconnected.
+// The next car screen opens on the home page, not the last video (spec reconnect-home), unless the driver turned on
+// [resume] (spec reconnect-resume), which preserves pageUrl and resumeAt for reconnect. A car screen recreated while
+// still connected (reverse camera) keeps both.
 internal fun onCarConnection(type: Int, resume: Boolean = false) {
-    if (type != CarConnection.CONNECTION_TYPE_NOT_CONNECTED || resume) return
-    pageUrl = ""
-    resumeAt = null
-    // No video is left, so the car's media card and the phone bar stop offering the last one. A video asked for
-    // with no car screen (pendingUrl) still opens on the next screen, so the phone bar keeps its message.
-    sharedSession?.setMetadata(null)
+    if (type != CarConnection.CONNECTION_TYPE_NOT_CONNECTED) return
+    carLink?.onCarDisconnected()
+    if (!resume) {
+        pageUrl = ""
+        resumeAt = null
+        // No video is left, so the car's media card and the phone bar stop offering the last one. A video asked for
+        // with no car screen (pendingUrl) still opens on the next screen, so the phone bar keeps its message.
+        sharedSession?.setMetadata(null)
+    }
     sharedSession?.setPlaybackState(if (pendingUrl != null) waitingForCar() else playbackState(false))
 }
 

@@ -280,7 +280,11 @@ class LoginActivity : Activity() {
     // Offers a newer GitHub release once per launch, until it's installed or skipped. Failures stay silent.
     private fun checkUpdate() = thread {
         val release = runCatching {
-            JSONObject(URL(RELEASES_API).openStream().bufferedReader().use { it.readText() })
+            val conn = URL(RELEASES_API).openConnection().apply {
+                connectTimeout = 5_000
+                readTimeout = 8_000
+            }
+            JSONObject(conn.getInputStream().bufferedReader().use { it.readText() })
         }.getOrNull() ?: return@thread
         val tag = release.optString("tag_name")
         val page = release.optString("html_url").takeIf { it.startsWith("https://github.com/") } ?: return@thread
@@ -295,6 +299,23 @@ class LoginActivity : Activity() {
                 .setNegativeButton(R.string.update_skip) { _, _ -> prefs(this).edit().putString("skippedUpdate", tag).apply() }
                 .show()
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        web?.resumeTimers()
+        web?.onResume()
+        client?.setActive(true)
+        bar?.setUiVisible(true)
+    }
+
+    override fun onStop() {
+        bar?.setUiVisible(false)
+        client?.setActive(false)
+        web?.onPause()
+        // Pause global Chromium timers only when no car WebView is alive, so background car playback stays untouched.
+        if (!carPlaying()) web?.pauseTimers()
+        super.onStop()
     }
 
     override fun onDestroy() {

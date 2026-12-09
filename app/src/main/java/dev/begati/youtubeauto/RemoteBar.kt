@@ -62,8 +62,10 @@ internal class RemoteBar(ctx: Context, private val car: MediaController) : andro
         override fun onPlaybackStateChanged(s: PlaybackState?) = update()
     }
     private var carOpen = carPlaying()
+    private var uiVisible = false
     private val tick = object : Runnable {
         override fun run() {
+            if (!uiVisible) return
             if (carPlaying() != carOpen) update() // the car player came or went: no session event for that
             updateTime()
             handler.postDelayed(this, 1000)
@@ -86,14 +88,25 @@ internal class RemoteBar(ctx: Context, private val car: MediaController) : andro
             addView(controls)
         })
         addView(timeRow)
-        car.registerCallback(callback, handler)
         update()
-        handler.post(tick)
+    }
+
+    fun setUiVisible(visible: Boolean) {
+        if (visible == uiVisible) return
+        uiVisible = visible
+        if (visible) {
+            car.registerCallback(callback, handler)
+            update()
+            handler.removeCallbacks(tick)
+            handler.postDelayed(tick, 1000)
+        } else {
+            handler.removeCallbacks(tick)
+            runCatching { car.unregisterCallback(callback) }
+        }
     }
 
     fun release() {
-        handler.removeCallbacks(tick)
-        car.unregisterCallback(callback)
+        setUiVisible(false)
     }
 
     // Proporção (cycles and saves, like the car button), Qualidade and Velocidade (saved, then pushed to the car video).

@@ -14,6 +14,7 @@ internal fun movingAfter(was: Boolean, mps: Float) = if (was) mps >= 0.5f else m
 internal class SpeedWatch(private val ctx: Context, private val onChange: () -> Unit) {
     var moving = false
         private set
+    private var active = false
     private var lastFix: android.location.Location? = null
     private val listener = android.location.LocationListener { l ->
         // Fixes without a speed get one from the distance to the previous fix.
@@ -29,17 +30,23 @@ internal class SpeedWatch(private val ctx: Context, private val onChange: () -> 
     }
 
     fun start() {
+        if (active) return
         if (ctx.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
         runCatching {
             ctx.getSystemService(android.location.LocationManager::class.java).requestLocationUpdates(
-                android.location.LocationManager.GPS_PROVIDER, 1000L, 0f, listener, android.os.Looper.getMainLooper(),
+                android.location.LocationManager.GPS_PROVIDER, 2000L, 0f, listener, android.os.Looper.getMainLooper(),
             )
+            active = true
         }
     }
 
     /** Stops the updates; not moving anymore (the caller refreshes what depends on it). */
     fun stop() {
-        runCatching { ctx.getSystemService(android.location.LocationManager::class.java).removeUpdates(listener) }
+        if (active) {
+            runCatching { ctx.getSystemService(android.location.LocationManager::class.java).removeUpdates(listener) }
+            active = false
+        }
+        lastFix = null
         moving = false
     }
 }

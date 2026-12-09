@@ -20,6 +20,8 @@ internal fun isNetworkError(code: Int) = code in setOf(
     WebViewClient.ERROR_IO, WebViewClient.ERROR_UNKNOWN,
 )
 
+internal fun nextRetryDelayMs(currentMs: Long): Long = (currentMs * 2).coerceAtMost(30_000L)
+
 /**
  * WebViewClient that covers the page with [overlay] while its main frame can't load (no network), and reloads it
  * every 5 s and as soon as a network with internet comes up, until it loads. Call [release] when the WebView goes.
@@ -32,13 +34,16 @@ internal open class OfflineRetry(ctx: Context, private val overlay: View) : WebV
     private var failed = false
     // After release the WebView is gone or going: nothing may reload it any more.
     private var released = false
-    private val retry = Runnable { if (!released) web?.reload() } // reload, not loadUrl: no error entries in the back history
+    private var active = true
+    private var retryDelayMs = 5_000L
+    private val retry = Runnable { if (!released && active) web?.reload() } // reload, not loadUrl: no error entries in the back history
     private val connectivity = ctx.getSystemService(android.net.ConnectivityManager::class.java)
     private val network = object : android.net.ConnectivityManager.NetworkCallback() {
         override fun onAvailable(n: android.net.Network) {
             handler.post {
                 // Only while the current load is the failed one: a new navigation (Início, search) must not be replaced.
-                if (released || !failed) return@post
+                retryDelayMs = 5_000L
+                if (released || !active || !failed) return@post
                 handler.removeCallbacks(retry)
                 retry.run()
             }
@@ -55,8 +60,21 @@ internal open class OfflineRetry(ctx: Context, private val overlay: View) : WebV
         )
     }
 
+    fun setActive(on: Boolean) {
+        if (active == on) return
+        active = on
+        if (!on) {
+            handler.removeCallbacks(retry)
+        } else if (failed && !released) {
+            retryDelayMs = 5_000L
+            handler.removeCallbacks(retry)
+            handler.post(retry)
+        }
+    }
+
     fun release() {
         released = true
+        active = false
         web = null
         handler.removeCallbacks(retry)
         connectivity.unregisterNetworkCallback(network)
@@ -79,11 +97,15 @@ internal open class OfflineRetry(ctx: Context, private val overlay: View) : WebV
         failed = true
         overlay.visibility = View.VISIBLE
         handler.removeCallbacks(retry)
-        handler.postDelayed(retry, 5000)
+        if (active) {
+            handler.postDelayed(retry, retryDelayMs)
+            retryDelayMs = nextRetryDelayMs(retryDelayMs)
+        }
     }
 
     override fun onPageFinished(view: WebView, url: String?) {
         if (failed) return // WebView's own error page under the overlay
+        retryDelayMs = 5_000L
         overlay.visibility = View.GONE
         handler.removeCallbacks(retry)
         onLoaded(view)

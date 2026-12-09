@@ -55,6 +55,52 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
     private var stable: List<Int>? = null
     // Uptime of the last template refresh asked to confirm a media card (see onVisibleAreaChanged).
     private var confirmAt = 0L
+    private val confirmArea = Runnable {
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.CREATED)) invalidate()
+    }
+    // Strip visibility and temporary reveal fallback for taps/jitter-taps that the host drops.
+    private var stripsUp = false
+    private var stripsShownAt = 0L
+    private var tempRevealStrips = false
+    private val hideTempReveal = Runnable { clearTempReveal(invalidateNow = true) }
+    private val ensureStripsVisible = Runnable {
+        if (onWatch && playing && !stripsUp && !tempRevealStrips && display?.surface != null && cover?.shown != true) {
+            revealControlsTemporarily()
+        }
+    }
+    // Capacitive touchscreen jitter-tap detector: tiny scroll bursts (< 28 px) on /watch reveal controls instead of seeking.
+    private var scrollAccumX = 0f
+    private var scrollAccumY = 0f
+    private var scrollGestureActive = false
+    private val endScrollGesture = Runnable {
+        val wasActive = scrollGestureActive
+        val ax = scrollAccumX
+        val ay = scrollAccumY
+        scrollGestureActive = false
+        scrollAccumX = 0f
+        scrollAccumY = 0f
+        if (!wasActive || !onWatch || dragSeeking != null || cover?.shown == true || !isScrollJitterTap(ax, ay)) return@Runnable
+        if (endCounting) {
+            goHome.run()
+            return@Runnable
+        }
+        if (!stripsUp && !tempRevealStrips) {
+            revealControlsTemporarily()
+        } else if (tempRevealStrips) {
+            clearTempReveal(invalidateNow = true)
+        } else {
+            val (w, h) = displaySize ?: return@Runnable
+            val (l, t, r, b) = webViewBounds(w, h, area)
+            tap((l + r) / 2f, (t + b) / 2f)
+        }
+    }
+    // Grace timer after surface detach: pauses Chromium renderer when not playing audio in background.
+    private val detachPause = Runnable {
+        if (display?.surface == null && (!flag(carContext, "background") || !playing)) {
+            client?.setActive(false)
+            webView?.onPause()
+        }
+    }
     // The WebView's client: loading screen and retries while offline (see OfflineRetry).
     private var client: OfflineRetry? = null
     // Set while a video is fullscreen; calling it exits fullscreen.
@@ -126,8 +172,15 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
                 updateCover()
             }
             // Same values the page saves when the driver changes them in the player: no change, no event, no loop.
-            "captions", "quality", "speed" -> applyPlayback()
-            "autoplay" -> applyAutoplay() // the page's switch follows on its next tick; the cookie, on the next load
+            "captions", "quality", "speed" -> {
+                pushConfig()
+                applyPlayback()
+            }
+            "autoplay" -> {
+                pushConfig()
+                applyAutoplay() // the page's switch follows on its next tick; the cookie, on the next load
+            }
+            "fullscreen", "aspect", "skipAds", "background" -> pushConfig()
         }
     }
     // Phone GPS: whether the car is moving, for the audio-only cover (see SpeedWatch).
@@ -179,7 +232,6 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
         pendingUrl = null
         pageUrl = startUrl(prefs(ctx), pageUrl)
         setPlaying(false)
-        listenSpeed()
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onDestroy(owner: LifecycleOwner) {
                 stopSpeed()
@@ -194,18 +246,59 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
 
     val hasPlayer get() = webView != null
 
-    // Speed for the audio-only cover, from the phone's GPS while the flag is on. Not the car's speed sensor: Android
-    // Auto only hands that to apps holding CAR_SPEED, which a sideloaded app can't get. Location access is asked on
-    // the phone (LoginActivity); without it the page just stays.
-    // ponytail: GPS runs while the car screen lives; fine in a car on a charger, add a lower-power source if battery shows up
+    // Speed for the audio-only cover, from the phone's GPS while the flag is on and the car surface is attached.
+    // Not the car's speed sensor: Android Auto only hands that to apps holding CAR_SPEED, which a sideloaded app can't
+    // get. Location access is asked on the phone (LoginActivity); without it the page just stays.
     private fun listenSpeed() {
-        if (!flag(carContext, "audioWhileMoving")) return stopSpeed()
+        if (display?.surface == null || !flag(carContext, "audioWhileMoving")) return stopSpeed()
         speed.start()
     }
 
     private fun stopSpeed() {
         speed.stop()
         updateCover()
+    }
+
+    /** Called on car disconnect: pauses playback, stops GPS, and tears down display/WebView to save battery. */
+    fun onCarDisconnected() {
+        js(JS_PAUSE)
+        playing = false
+        stopSpeed()
+        teardown()
+    }
+
+    private fun pushConfig() {
+        js(jsConfig(carContext))
+    }
+
+    private fun revealControlsTemporarily() {
+        ui.removeCallbacks(ensureStripsVisible)
+        ui.removeCallbacks(hideTempReveal)
+        tempRevealStrips = true
+        fitToArea()
+        invalidate()
+        ui.postDelayed(hideTempReveal, TEMP_REVEAL_MS)
+        if (!flag(carContext, "fullscreen")) {
+            val (w, h) = displaySize ?: return
+            val (l, t, r, b) = webViewBounds(w, h, area)
+            tap((l + r) / 2f, (t + b) / 2f)
+        }
+    }
+
+    private fun clearTempReveal(invalidateNow: Boolean) {
+        ui.removeCallbacks(hideTempReveal)
+        ui.removeCallbacks(ensureStripsVisible)
+        if (!tempRevealStrips) return
+        tempRevealStrips = false
+        fitToArea()
+        if (invalidateNow) invalidate()
+    }
+
+    private fun resetScrollJitter() {
+        ui.removeCallbacks(endScrollGesture)
+        scrollGestureActive = false
+        scrollAccumX = 0f
+        scrollAccumY = 0f
     }
 
     // Shows the cover while moving with the flag on; the video keeps playing under it.
@@ -238,7 +331,16 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
     private fun setPlaying(p: Boolean) {
         // On screen: the surface is drawn, no audio cover over it, and no list (settings, search) pushed on top.
         val visible = display?.surface != null && cover?.shown != true && screenManager.top === this
-        if (p) stopEnd() // playing again: no countdown back to the start page
+        if (p) {
+            stopEnd() // playing again: no countdown back to the start page
+            ui.removeCallbacks(detachPause)
+        } else {
+            clearTempReveal(invalidateNow = false)
+            if (display?.surface == null) {
+                ui.removeCallbacks(detachPause)
+                ui.postDelayed(detachPause, DETACH_GRACE_MS)
+            }
+        }
         if (p && takeGestureHint(prefs(carContext), onWatch, visible, hintShown)) {
             hintShown = true
             hint?.show()
@@ -375,10 +477,18 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
         if (!art.startsWith("https://")) return
         thread {
             val bmp = runCatching {
-                val full = URL(art).openStream().use(BitmapFactory::decodeStream)
+                val conn = URL(art).openConnection().apply {
+                    connectTimeout = 8_000
+                    readTimeout = 10_000
+                }
+                val full = conn.getInputStream().use(BitmapFactory::decodeStream) ?: return@runCatching null
                 // Metadata crosses Binder (~1 MB limit), so cap the artwork size.
                 val (w, h) = artSize(full.width, full.height)
-                if (w != full.width || h != full.height) Bitmap.createScaledBitmap(full, w, h, true) else full
+                if (w != full.width || h != full.height) {
+                    Bitmap.createScaledBitmap(full, w, h, true).also { if (it !== full) full.recycle() }
+                } else {
+                    full
+                }
             }.getOrNull()
             carContext.mainExecutor.execute { publish(bmp) }
         }
@@ -404,13 +514,18 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
         "next" -> Action.Builder().setIcon(icon(R.drawable.ic_skip_next)).setOnClickListener { js(JS_NEXT) }.build()
         // Go to (Início, Inscrições, Histórico, Playlists) while browsing, one tap from the page.
         "goto" -> Action.Builder().setIcon(icon(R.drawable.ic_video_library))
-            .setOnClickListener { screenManager.push(HomeMenuScreen(carContext, ::goTo)) }.build()
+            .setOnClickListener {
+                clearTempReveal(invalidateNow = false)
+                screenManager.push(HomeMenuScreen(carContext, ::goTo))
+            }.build()
         else -> Action.Builder()
             .setIcon(icon(R.drawable.ic_settings))
             .setOnClickListener {
+                clearTempReveal(invalidateNow = false)
                 stopEnd() // a list over the video: the countdown would run unseen
                 screenManager.push(SettingsScreen(carContext, onGo = ::goTo) {
-                    // Flags are read live by the page; zoom, quality, speed and captions need a push.
+                    // Push cached flags/aspect immediately; zoom, quality, speed and captions also need a push.
+                    pushConfig()
                     webView?.settings?.textZoom = choice(carContext, TEXT_ZOOM).toInt()
                     applyPlayback()
                     listenSpeed() // the audio flag may have just been turned on
@@ -429,16 +544,18 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
         addAction(if (pin) Action.Builder(a).setFlags(Action.FLAG_IS_PERSISTENT).build() else a)
 
     override fun onGetTemplate(): androidx.car.app.model.Template {
-        pin = stripsPinned(onWatch, playing, carContext.carAppApiLevel)
+        pin = stripsPinnedWithReveal(onWatch, playing, carContext.carAppApiLevel, tempRevealStrips)
         return NavigationTemplate.Builder()
         .setActionStrip(
             ActionStrip.Builder()
                 .add(Action.Builder().setIcon(icon(R.drawable.ic_arrow_back)).setOnClickListener {
+                    clearTempReveal(invalidateNow = false)
                     stopEnd() // leaving the video: no countdown landing over the page gone back to
                     exitFullscreen?.onCustomViewHidden() ?: webView?.goBack()
                 }.build())
                 // The configured start page, the same place the end-of-video countdown goes (spec critique-fixes).
                 .add(Action.Builder().setIcon(icon(R.drawable.ic_home)).setOnClickListener {
+                    clearTempReveal(invalidateNow = false)
                     stopEnd()
                     pageUrl = choice(carContext, HOME_PAGE)
                     webView?.loadUrl(pageUrl)
@@ -449,6 +566,7 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
                         add(Action.Builder().setIcon(icon(if (playing) R.drawable.ic_pause else R.drawable.ic_play_arrow)).setOnClickListener { js(JS_TOGGLE) }.build())
                 }
                 .add(Action.Builder().setIcon(icon(R.drawable.ic_search)).setOnClickListener {
+                    clearTempReveal(invalidateNow = false)
                     stopEnd()
                     screenManager.push(SearchScreen(carContext) { query ->
                         pageUrl = searchUrl(query)
@@ -468,11 +586,18 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
 
     override fun onSurfaceAvailable(container: SurfaceContainer) {
         val surface = container.surface ?: return
+        ui.removeCallbacks(detachPause)
         val size = listOf(container.width, container.height, container.dpi)
         // Same size: reattach to the live display, page and playback untouched.
         // Different size: Presentation dismisses itself on metric changes, so rebuild (reloads pageUrl).
         if (display != null && size == displaySize) {
             display?.surface = surface
+            webView?.resumeTimers()
+            webView?.onResume()
+            client?.setActive(true)
+            js("window.__ytaDetached=false")
+            listenSpeed()
+            fitToArea()
             return
         }
         teardown()
@@ -480,6 +605,7 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
         val vd = dm.createVirtualDisplay("youtube", container.width, container.height, container.dpi, surface, 0)
         display = vd
         displaySize = size
+        listenSpeed()
         // Explicit dark theme without an action bar (AppTheme has one, a black band over the page): the WebView asks
         // YouTube for dark mode whatever the phone or the car day/night mode is.
         presentation = Presentation(carContext, vd.display, android.R.style.Theme_DeviceDefault_NoActionBar).apply {
@@ -529,6 +655,7 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
                 webViewClient = object : OfflineRetry(carContext, offline) {
                     override fun onLoaded(view: WebView) {
                         view.evaluateJavascript(PAGE_JS, null)
+                        pushConfig()
                         fitToArea() // tells the new page where the strips are
                     }
 
@@ -542,6 +669,7 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
                     override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                         url ?: return
                         pageUrl = url
+                        if (!onWatch) clearTempReveal(invalidateNow = false)
                         // Another video: the last one's previous/next no longer apply until the page reports this one's.
                         if (videoIdFromUrl(url) != neighborsOf) {
                             neighborsOf = videoIdFromUrl(url)
@@ -575,6 +703,8 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
                     WebViewCompat.addDocumentStartJavaScript(this, start, setOf("https://m.youtube.com"))
                 }
                 applyAutoplay()
+                resumeTimers()
+                onResume()
                 loadUrl(withResume(pageUrl, resumeAt))
             }
             webView = wv
@@ -599,13 +729,27 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
     }
 
     // Keep the display, WebView and playback alive; only drop the surface we can no longer draw on.
+    // Stop GPS immediately and pause the WebView renderer after a grace window when not playing background audio.
     override fun onSurfaceDestroyed(container: SurfaceContainer) {
         display?.surface = null
+        clearTempReveal(invalidateNow = false)
+        resetScrollJitter()
         stopEnd() // unseen: it starts again from the next ended report once the screen is back
+        stopSpeed()
+        js("window.__ytaDetached=true")
         if (!flag(carContext, "background")) js(JS_PAUSE)
+        ui.removeCallbacks(detachPause)
+        if (!flag(carContext, "background") || !playing) ui.postDelayed(detachPause, DETACH_GRACE_MS)
     }
 
     private fun teardown() {
+        ui.removeCallbacks(detachPause)
+        ui.removeCallbacks(confirmArea)
+        ui.removeCallbacks(hideTempReveal)
+        ui.removeCallbacks(ensureStripsVisible)
+        resetScrollJitter()
+        stripsUp = false
+        tempRevealStrips = false
         client?.release()
         client = null
         webView?.destroy()
@@ -652,9 +796,8 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
         val now = SystemClock.uptimeMillis()
         if (webViewBounds(w, h, area) != listOf(0, 0, w, h) && now - confirmAt > 2000) {
             confirmAt = now
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                if (lifecycle.currentState.isAtLeast(Lifecycle.State.CREATED)) invalidate()
-            }, 500)
+            ui.removeCallbacks(confirmArea)
+            ui.postDelayed(confirmArea, 500)
         }
     }
 
@@ -662,7 +805,11 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
     private fun fitToArea() {
         val frame = root ?: return
         val (w, h) = displaySize ?: return
-        js(stripsJs(stripsShown(w, h, area, stable)))
+        val shown = effectiveStripsShown(w, h, area, stable, tempRevealStrips)
+        if (shown && !stripsUp) stripsShownAt = SystemClock.uptimeMillis()
+        stripsUp = shown
+        if (shown) ui.removeCallbacks(ensureStripsVisible)
+        js(stripsJs(shown))
         val (l, t, r, b) = webViewBounds(w, h, area)
         for (i in 0 until frame.childCount) {
             frame.getChildAt(i).layoutParams = FrameLayout.LayoutParams(r - l, b - t).apply {
@@ -684,7 +831,9 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
 
     // Double tap (the host's onScale with factor 2): 10 s back on the player's left half, forward on its right half.
     override fun onScale(focusX: Float, focusY: Float, scaleFactor: Float) {
+        resetScrollJitter()
         touched()
+        if (cover?.shown == true) return
         if (scaleFactor != 2f || !onWatch) return // a pinch, or no video: nothing to read
         geometry { g ->
             val skip = doubleTapSkip(onWatch, scaleFactor, focusX, focusY, g.player)
@@ -709,22 +858,54 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
     }
 
     // A drag on a video that starts sideways seeks, the WebView's width being the whole video; any other drag scrolls
-    // the page. The seek happens once, when the drag ends (endDrag), not on every scroll.
+    // the page. Tiny jitter bursts (< 24 px) on /watch wait to settle as a tap so capacitive noise reveals controls
+    // instead of triggering a micro-seek or getting swallowed.
     override fun onScroll(distanceX: Float, distanceY: Float) {
         touched()
-        ui.removeCallbacks(endDrag)
-        ui.postDelayed(endDrag, 300)
+        if (cover?.shown == true) return
+        if (!onWatch) {
+            ui.removeCallbacks(endDrag)
+            ui.postDelayed(endDrag, 300)
+            if (dragSeeking == null) {
+                dragSeeking = false
+                dragChips = dragScrollsChips(false, distanceX, distanceY)
+            }
+            if (dragChips) return js(jsScrollChips((distanceX / (webView?.resources?.displayMetrics?.density ?: 1f)).toInt()))
+            webView?.scrollBy(distanceX.toInt(), distanceY.toInt())
+            return
+        }
         // distanceX is how far the content would scroll: positive when the finger moves left.
         if (dragSeeking == null) {
-            dragSeeking = dragSeeks(onWatch, durationMs, -distanceX, distanceY)
-            dragChips = dragScrollsChips(onWatch, distanceX, distanceY)
+            scrollAccumX += distanceX
+            scrollAccumY += distanceY
+            scrollGestureActive = true
+            if (!scrollCommitted(scrollAccumX, scrollAccumY)) {
+                ui.removeCallbacks(endScrollGesture)
+                ui.postDelayed(endScrollGesture, JITTER_TAP_SETTLE_MS)
+                return
+            }
+            val dx = scrollAccumX
+            val dy = scrollAccumY
+            resetScrollJitter()
+            dragSeeking = dragSeeks(true, durationMs, -dx, dy)
+            dragChips = false
             dragId = videoIdFromUrl(pageUrl)
             dragStartMs = positionMs.coerceAtLeast(0)
-            dragFingerX = 0f
-            // positionMs lags up to 500 ms: start from the page's own time as soon as it answers.
-            if (dragSeeking == true) geometry { g -> if (dragSeeking == true && g.durationMs > 0) { dragStartMs = g.positionMs; showDrag() } }
+            ui.removeCallbacks(endDrag)
+            ui.postDelayed(endDrag, 300)
+            if (dragSeeking == true) {
+                clearTempReveal(invalidateNow = false)
+                dragFingerX = -dx
+                // positionMs lags up to 500 ms: start from the page's own time as soon as it answers.
+                geometry { g -> if (dragSeeking == true && g.durationMs > 0) { dragStartMs = g.positionMs; showDrag() } }
+                showDrag()
+            } else {
+                webView?.scrollBy(dx.toInt(), dy.toInt())
+            }
+            return
         }
-        if (dragChips) return js(jsScrollChips((distanceX / (webView?.resources?.displayMetrics?.density ?: 1f)).toInt()))
+        ui.removeCallbacks(endDrag)
+        ui.postDelayed(endDrag, 300)
         if (dragSeeking != true) {
             webView?.scrollBy(distanceX.toInt(), distanceY.toInt())
             return
@@ -741,24 +922,58 @@ class YoutubeScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback {
     }
 
     // Called only on hosts with Car API level >= 5. On a video, a tap on YouTube's visible progress bar seeks there
-    // (the player ignores a tap with no movement); any other tap goes to the page.
+    // (the player ignores a tap with no movement); any other tap goes to the page, and reveals controls deterministically
+    // if the host failed to bring up its strips.
     override fun onClick(x: Float, y: Float) {
+        resetScrollJitter()
         touched()
         if (endCounting) return goHome.run() // the countdown's tap: go now
+        if (cover?.shown == true) return
         if (!onWatch) return tap(x, y)
+        val allowBarTap = barTapAllowed(stripsUp, stripsShownAt, SystemClock.uptimeMillis())
+        val wasShown = stripsUp || tempRevealStrips
+        if (!allowBarTap) {
+            tap(x, y)
+            if (!wasShown && playing) {
+                ui.removeCallbacks(ensureStripsVisible)
+                ui.postDelayed(ensureStripsVisible, STRIPS_FALLBACK_MS)
+            }
+            return
+        }
         geometry { g ->
             val ms = barTapMs(x, y, g.bar, g.durationMs)
-            if (ms == null) tap(x, y) else js(jsSeekTo(ms / 1000.0))
+            if (ms != null) {
+                js(jsSeekTo(ms / 1000.0))
+                if (tempRevealStrips) {
+                    ui.removeCallbacks(hideTempReveal)
+                    ui.postDelayed(hideTempReveal, TEMP_REVEAL_MS)
+                }
+            } else {
+                tap(x, y)
+                if (tempRevealStrips) clearTempReveal(invalidateNow = true)
+            }
         }
     }
 
     private fun tap(x: Float, y: Float) {
         val target = root ?: return
         val t = SystemClock.uptimeMillis()
-        for (action in intArrayOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
-            val e = MotionEvent.obtain(t, t, action, x, y, 0)
-            target.dispatchTouchEvent(e)
-            e.recycle()
+        val down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0).apply {
+            source = android.view.InputDevice.SOURCE_TOUCHSCREEN
         }
+        val up = MotionEvent.obtain(t, t + 15L, MotionEvent.ACTION_UP, x, y, 0).apply {
+            source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+        }
+        target.dispatchTouchEvent(down)
+        target.dispatchTouchEvent(up)
+        down.recycle()
+        up.recycle()
+    }
+
+    private companion object {
+        const val JITTER_TAP_SETTLE_MS = 160L
+        const val STRIPS_FALLBACK_MS = 250L
+        const val TEMP_REVEAL_MS = 6_000L
+        const val DETACH_GRACE_MS = 10_000L
     }
 }

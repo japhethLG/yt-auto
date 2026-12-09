@@ -4,6 +4,21 @@ import org.json.JSONObject
 
 // Car video gestures. Points and rects (left, top, right, bottom) are in car surface pixels.
 
+// Minimum finger travel before onScroll commits to a drag-seek or page scroll, and max travel for a
+// capacitive-touchscreen jitter burst to still register as a tap on /watch.
+internal const val DRAG_START_PX = 24f
+internal const val JITTER_TAP_MAX_PX = 28f
+internal const val BAR_TAP_GRACE_MS = 350L
+
+internal fun scrollCommitted(accumX: Float, accumY: Float): Boolean =
+    kotlin.math.hypot(accumX.toDouble(), accumY.toDouble()) >= DRAG_START_PX
+
+internal fun isScrollJitterTap(accumX: Float, accumY: Float): Boolean =
+    kotlin.math.hypot(accumX.toDouble(), accumY.toDouble()) < JITTER_TAP_MAX_PX
+
+internal fun barTapAllowed(stripsUp: Boolean, stripsShownAtMs: Long, nowMs: Long, graceMs: Long = BAR_TAP_GRACE_MS): Boolean =
+    stripsUp && (nowMs - stripsShownAtMs >= graceMs)
+
 // The host turns a double tap into onScale with factor 2 (a map zoom) and drops both taps: seconds to skip, 0 for none.
 internal fun doubleTapSkip(onWatch: Boolean, scale: Float, x: Float, y: Float, player: List<Float>?): Int {
     if (!onWatch || scale != 2f || player == null) return 0

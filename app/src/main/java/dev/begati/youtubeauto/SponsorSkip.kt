@@ -23,7 +23,11 @@ internal class SponsorSkip(private val main: Executor, private val onSkip: (Doub
             thread {
                 // 404 means no segments for that prefix: the same empty list as a failure.
                 val segs = runCatching {
-                    parseSegments(URL(sponsorUrl(videoId)).openStream().bufferedReader().use { it.readText() }, videoId)
+                    val conn = URL(sponsorUrl(videoId)).openConnection().apply {
+                        connectTimeout = 5_000
+                        readTimeout = 8_000
+                    }
+                    parseSegments(conn.getInputStream().bufferedReader().use { it.readText() }, videoId)
                 }.getOrDefault(emptyList())
                 main.execute { if (id == videoId) segments = segs }
             }

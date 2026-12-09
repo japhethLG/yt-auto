@@ -71,20 +71,45 @@ internal const val JS_APPLY_PLAYBACK =
 // - opens /shorts/<id> as /watch?v=<id> (the shorts page blocks playback behind an "open the app" dialog)
 // - unmutes a video that autoplayed muted (opened from the phone or the media card), during its first 5 s
 // ponytail: tied to m.youtube.com markup; re-inspect via chrome://inspect when YouTube changes it
+// Pushes cached settings into the car page so PAGE_JS's 500 ms tick avoids blocking JNI bridge calls.
+internal fun jsConfig(
+    fullscreen: Boolean,
+    aspect: String,
+    skipAds: Boolean,
+    autoplay: Boolean,
+    captions: Boolean,
+    background: Boolean,
+): String {
+    val safeAspect = aspect.replace("'", "")
+    return "window.__ytaCfg={fullscreen:$fullscreen,aspect:'$safeAspect',skipAds:$skipAds,autoplay:$autoplay,captions:$captions,background:$background};"
+}
+
+internal fun jsConfig(ctx: android.content.Context): String = jsConfig(
+    fullscreen = flag(ctx, "fullscreen"),
+    aspect = choice(ctx, ASPECT),
+    skipAds = flag(ctx, "skipAds"),
+    autoplay = flag(ctx, "autoplay"),
+    captions = flag(ctx, "captions"),
+    background = flag(ctx, "background"),
+)
+
 internal const val PAGE_JS =
     "(()=>{if(window.__yta)return;window.__yta=1;" +
+        "const F=k=>window.__ytaCfg?!!window.__ytaCfg[k]:yta.flag(k),A=()=>window.__ytaCfg?window.__ytaCfg.aspect:yta.aspect();" +
         "const P=Document.prototype,H=Object.getOwnPropertyDescriptor(P,'hidden').get," +
         "V=Object.getOwnPropertyDescriptor(P,'visibilityState').get;" +
-        "Object.defineProperty(document,'hidden',{get(){return yta.flag('background')?false:H.call(this)}});" +
-        "Object.defineProperty(document,'visibilityState',{get(){return yta.flag('background')?'visible':V.call(this)}});" +
-        "window.addEventListener('visibilitychange',e=>{if(yta.flag('background'))e.stopImmediatePropagation()},true);" +
+        "Object.defineProperty(document,'hidden',{get(){return F('background')?false:H.call(this)}});" +
+        "Object.defineProperty(document,'visibilityState',{get(){return F('background')?'visible':V.call(this)}});" +
+        "window.addEventListener('visibilitychange',e=>{if(F('background'))e.stopImmediatePropagation()},true);" +
         "const meta=()=>{const m=navigator.mediaSession&&navigator.mediaSession.metadata;" +
         "const id=new URLSearchParams(location.search).get('v');" +
         "const pv=document.getElementById('${PLAYER_ID}'),vd=pv&&pv.getVideoData&&pv.getVideoData();" +
         // document.title is a bare "YouTube" until the page fills it in: skip that placeholder.
         "const tt=m&&m.title||document.title.replace(/ - YouTube\$/,'');if(tt==='YouTube')return;" +
-        "yta.meta(tt,m&&m.artist||vd&&vd.author||''," +
-        "m&&m.artwork&&m.artwork.length?m.artwork[m.artwork.length-1].src:(id?'https://i.ytimg.com/vi/'+id+'/hqdefault.jpg':''))};" +
+        "const ar=m&&m.artist||vd&&vd.author||'';" +
+        "const img=m&&m.artwork&&m.artwork.length?m.artwork[m.artwork.length-1].src:(id?'https://i.ytimg.com/vi/'+id+'/hqdefault.jpg':'');" +
+        "const mk=tt+'|'+ar+'|'+img;if(mk===window.__ytaMetaKey)return;window.__ytaMetaKey=mk;" +
+        "yta.meta(tt,ar,img)};" +
         // Only the main player (watch page or miniplayer) counts: a feed preview playing is not "a video playing".
         "const main=e=>e.target.closest&&!!e.target.closest('#${PLAYER_ID}');" +
         "document.addEventListener('play',e=>{if(!main(e))return;yta.playing(true);meta();setTimeout(meta,1500)},true);" +
@@ -144,20 +169,25 @@ internal const val PAGE_JS =
         // the phone or the media card) fires its play event too early to be heard.
         // pl starts unknown so a new document (Início after a video) reports its state even when nothing plays.
         "const v=document.querySelector('${MAIN_VIDEO}'),on=!!v&&!v.paused&&!v.ended;if(on!==pl){pl=on;yta.playing(on)}" +
+        // Surface detached and video paused: skip heavy DOM polling until playback or surface resumes.
+        "if(window.__ytaDetached&&!on)return;" +
         // Title and channel fill in late after a load (document.title is "YouTube" at first): report while playing;
-        // the app drops repeats.
+        // deduplicated via __ytaMetaKey.
         "if(on&&location.pathname==='/watch')meta();" +
-        "document.documentElement.classList.toggle('yta-watch'," +
-        "yta.flag('fullscreen')&&location.pathname==='/watch');" +
-        "document.documentElement.style.setProperty('--yta-fit',yta.aspect());" +
-        "document.documentElement.classList.toggle('yta-noads',yta.flag('skipAds'));" +
+        "const de=document.documentElement;" +
+        "const wOn=F('fullscreen')&&location.pathname==='/watch';" +
+        "if(wOn!==window.__ytaW){window.__ytaW=wOn;de.classList.toggle('yta-watch',wOn)}" +
+        "const asp=A();" +
+        "if(asp!==window.__ytaFit){window.__ytaFit=asp;de.style.setProperty('--yta-fit',asp)}" +
+        "const naOn=F('skipAds');" +
+        "if(naOn!==window.__ytaNA){window.__ytaNA=naOn;de.classList.toggle('yta-noads',naOn)}" +
         // Only the URL's own video counts: during an ad the player reports the ad's id and time.
         "const p=document.getElementById('${PLAYER_ID}'),id=new URLSearchParams(location.search).get('v');" +
         // End of the video (spec video-end), with the last autoplay state YouTube's toggle showed: the toggle is only in
         // the page on some videos, so -1 when it was never seen. Reported while ended and once when that changes.
         // The phone's autoplay setting wins (spec autoplay-setting): a switch showing the other state is flipped.
         "const at=document.querySelector('.ytwAutonavToggleButtonHost');if(at){window.__ytaAn=at.getAttribute('aria-pressed')==='true';" +
-        "if(window.__ytaAn!==yta.flag('autoplay')){at.click();window.__ytaAn=!window.__ytaAn}}" +
+        "if(window.__ytaAn!==F('autoplay')){at.click();window.__ytaAn=!window.__ytaAn}}" +
         "const en=!!p&&!!p.getPlayerState&&p.getPlayerState()===0&&location.pathname==='/watch';" +
         "if(en||en!==window.__ytaEn){window.__ytaEn=en;yta.ended(en,window.__ytaAn===undefined?-1:window.__ytaAn?1:0,p&&p.getVideoData?p.getVideoData().video_id||'':'')}" +
         // Previous and next of YouTube's player (spec prev-next): its own buttons stay in the page while hidden, the
@@ -168,27 +198,33 @@ internal const val PAGE_JS =
         // its end (the player then moves on to the video by itself).
         "const ad=!!p&&p.classList.contains('ad-showing');" +
         // Title and channel above YouTube's time row (spec video-title), shown with the car's strips (yta-strips).
-        // Only the URL's own video counts, so an ad shows nothing. Re-added when YouTube redraws.
+        // Skip DOM mutations and layout measurements while detached or while strips are hidden.
+        "if(!window.__ytaDetached){" +
         "const cb=document.querySelector('.player-controls-bottom-left');if(cb){let tb=cb.querySelector('.yta-title');" +
         "if(!tb){tb=document.createElement('div');tb.className='yta-title';" +
         "for(let i=0;i<2;i++){const l=document.createElement('div');l.dir='auto';tb.appendChild(l)}cb.appendChild(tb)}" +
         "const td=!ad&&p&&p.getVideoData&&p.getVideoData(),tk=!!td&&td.video_id===id&&!!td.title;" +
-        "tb.hidden=!tk;if(tk){tb.children[0].textContent=td.title;tb.children[1].textContent=td.author||'';" +
-        // Short titles read bigger: from 20 px down to 14 px, 1 px at a time, until the line fits; then the ellipsis.
-        "const t0=tb.children[0],fk=td.title+'|'+cb.clientWidth+'|'+getComputedStyle(cb).fontSize;if(t0.__k!==fk){t0.__k=fk;let fs=20;t0.style.fontSize=fs+'px';" +
-        "while(fs>14&&t0.scrollWidth>t0.clientWidth)t0.style.fontSize=--fs+'px'}}}" +
-        "if(ad&&yta.flag('skipAds')){" +
+        "if(tb.hidden!==!tk)tb.hidden=!tk;if(tk){const t0=tb.children[0],t1=tb.children[1],au=td.author||'';" +
+        "if(t0.__t!==td.title){t0.__t=td.title;t0.textContent=td.title}" +
+        "if(t1.__a!==au){t1.__a=au;t1.textContent=au}" +
+        // Short titles read bigger: from 20 px down to 14 px, 1 px at a time, until the line fits; only measure while strips are up.
+        "if(de.classList.contains('yta-strips')){" +
+        "const fk=td.title+'|'+cb.clientWidth+'|'+getComputedStyle(cb).fontSize;if(t0.__k!==fk){t0.__k=fk;let fs=20;t0.style.fontSize=fs+'px';" +
+        "while(fs>14&&t0.scrollWidth>t0.clientWidth)t0.style.fontSize=--fs+'px'}}}}}" +
+        "if(ad&&naOn){" +
         "if(v&&v.duration>0&&isFinite(v.duration)&&v.currentTime<v.duration-0.1)v.currentTime=v.duration;" +
         "document.querySelector('${SKIP_AD_BUTTONS}')?.click()}" +
         // YouTube turns (auto-generated) captions on by itself after our per-video apply: around ads, as a muted
         // autoplay is unmuted and, on a fresh install, after a seek (a SponsorBlock skip). While captions are off in
         // the settings they are unloaded whenever they show up, the player's own CC button included.
-        "if(p&&p.getOption&&!ad&&!yta.flag('captions')){" +
+        "if(on&&p&&p.getOption&&!ad&&!F('captions')){" +
         "const t=p.getOption('captions','track');if(t&&t.languageCode)p.unloadModule('captions')}" +
         // A video opened without a tap on the car (phone remote, media card) autoplays muted, and the player mutes it
         // again right after the play event; unmute during its first 5 s of playback, so a later mute by hand sticks.
         "if(id&&p&&p.isMuted&&p.getPlayerState()===1&&p.getVideoData().video_id===id){if(id!==umId){umId=id;umN=0}if(umN++<10&&p.isMuted())p.unMute()}" +
-        "if(id&&p&&p.getVideoData&&p.getVideoData().video_id===id)yta.time(id,Math.floor(p.getCurrentTime()),Math.floor(p.getDuration()||0),p.getPlaybackRate?p.getPlaybackRate():1)},500)})()"
+        "if(id&&p&&p.getVideoData&&p.getVideoData().video_id===id){" +
+        "const ct=Math.floor(p.getCurrentTime()),dur=Math.floor(p.getDuration()||0),rt=p.getPlaybackRate?p.getPlaybackRate():1;" +
+        "const tk2=id+'|'+ct+'|'+dur+'|'+rt;if(tk2!==window.__ytaTimeKey){window.__ytaTimeKey=tk2;yta.time(id,ct,dur,rt)}}},500)})()"
 
 // Phone page (once per document): the phone is a remote, so it never plays.
 // - a tap on a video link (capture phase, before YouTube's own handlers) goes to remote.cast and is cancelled
@@ -202,9 +238,9 @@ internal const val PHONE_JS =
         "document.addEventListener('click',e=>{const a=e.target.closest&&e.target.closest('a[href]');" +
         "if(a&&remote.cast(abs(a.getAttribute('href')))){e.preventDefault();e.stopImmediatePropagation()}},true);" +
         "document.addEventListener('play',e=>e.target.pause&&e.target.pause(),true);" +
-        "let last='';setInterval(()=>{document.querySelectorAll('video').forEach(v=>v.paused||v.pause());" +
+        "let last='';setInterval(()=>{if(document.hidden)return;document.querySelectorAll('video').forEach(v=>v.paused||v.pause());" +
         "if(!/^\\/(watch|shorts\\/)/.test(location.pathname))last='';" +
-        "else if(location.href!==last){last=location.href;if(remote.cast(last))history.back()}},300)})()"
+        "else if(location.href!==last){last=location.href;if(remote.cast(last))history.back()}},500)})()"
 
 // Controls act on the main player (watch page or miniplayer), the same video whose state yta.playing reports.
 internal const val JS_PLAY = "document.querySelector('${MAIN_VIDEO}')?.play()"
