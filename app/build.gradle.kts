@@ -1,6 +1,18 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val commits = providers.gradleProperty("versionCode").map { it.toInt() }.orNull ?: runCatching {
+    providers.exec { commandLine("git", "rev-list", "--count", "HEAD") }.standardOutput.asText.get().trim().toInt()
+}.getOrDefault(15).coerceAtLeast(15)
+
+val verName = providers.gradleProperty("versionName").orNull ?: "1.9.$commits"
+
+val keystoreProps = Properties().apply {
+    rootProject.file("signing/keystore.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
 }
 
 android {
@@ -10,14 +22,28 @@ android {
         applicationId = "dev.begati.youtubeauto"
         minSdk = 29
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.9"
+        versionCode = commits
+        versionName = verName
+    }
+    signingConfigs {
+        create("release") {
+            val file = keystoreProps.getProperty("storeFile")?.let { rootProject.file(it) }
+            if (file != null && file.exists()) {
+                storeFile = file
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
     }
     buildTypes {
         release {
-            // ponytail: signed with the debug key so it installs over the debug build (same signature, keeps
-            // login and settings); a dedicated keystore is needed before publishing anywhere.
-            signingConfig = signingConfigs.getByName("debug")
+            val releaseKey = signingConfigs.getByName("release").storeFile
+            signingConfig = if (releaseKey != null && releaseKey.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
     compileOptions {
@@ -36,6 +62,20 @@ base.archivesName = "yt-auto-" + android.defaultConfig.versionName
 // One line per passed test: the spec checks are proven by these lines.
 tasks.withType<Test>().configureEach {
     testLogging { events("passed", "failed", "skipped") }
+}
+
+tasks.register("copyApk") {
+    val apk = layout.buildDirectory.file("outputs/apk/release/yt-auto-$verName-release.apk")
+    val out = rootDir.resolve("YTAuto.apk")
+    doLast {
+        apk.get().asFile.copyTo(out, overwrite = true)
+    }
+}
+
+afterEvaluate {
+    tasks.named("assembleRelease") {
+        finalizedBy("copyApk")
+    }
 }
 
 dependencies {

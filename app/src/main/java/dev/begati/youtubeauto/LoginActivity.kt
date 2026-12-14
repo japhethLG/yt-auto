@@ -18,7 +18,7 @@ import org.json.JSONObject
 import kotlin.concurrent.thread
 
 // Latest release of this app on GitHub: the app isn't on the Play Store, so it checks there for updates.
-private const val RELEASES_API = "https://api.github.com/repos/begati/yt-auto/releases/latest"
+private const val RELEASES_API = "https://api.github.com/repos/japhethLG/yt-auto/releases/latest"
 
 /** Whether release tag [tag] ("v1.1") is a newer version than [current] ("1.0"), number by number. */
 internal fun isNewer(tag: String, current: String): Boolean {
